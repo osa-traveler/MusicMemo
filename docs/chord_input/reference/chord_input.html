@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>コード入力ビュー 案C（参照プロトタイプ）</title>
+<!--
+  コード入力ビュー 案C の参照プロトタイプ（単体で開ける HTML）。
+  寸法・色・操作の「正解」として使う。実装（SwiftUI）はこれと見比べる。
+
+  URL パラメータで切り替え:
+    ?o=portrait      縦向き（834×1194）。省略時は横向き（1194×834）
+    &key=minor       A マイナー。省略時は C メジャー
+    &primary=degree  ボタンの主表示を度数に。省略時はコード名
+    &likely=0        「次に来やすいコード」の表示を消す
+    &pop=root|more   ルート／その他の質のポップオーバーを開いた状態で表示（スクリーンショット用）
+
+  音は WebAudio の三角波（試聴の目安。実機ではコードトラックの音色）。
+-->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+JP:wght@400;500;700&amp;display=swap">
+<style>
+body{margin:0;background:#D5D9DE}
+button{font-family:inherit}
+#app{display:inline-block}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+'use strict';
+// ───────── 音楽データ ─────────
+const PC = ['C','D♭','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
+// 質：表示の接尾辞と構成音（ルートからの半音）
+const Q = {
+  '': {s:'', iv:[0,4,7]}, 'm': {s:'m', iv:[0,3,7]}, '7': {s:'7', iv:[0,4,7,10]},
+  'maj7': {s:'maj7', iv:[0,4,7,11]}, 'm7': {s:'m7', iv:[0,3,7,10]}, 'sus4': {s:'sus4', iv:[0,5,7]},
+  'add9': {s:'add9', iv:[0,4,7,14]}, 'dim': {s:'dim', iv:[0,3,6]},
+  '6': {s:'6', iv:[0,4,7,9]}, 'm6': {s:'m6', iv:[0,3,7,9]}, '9': {s:'9', iv:[0,4,7,10,14]},
+  'maj9': {s:'maj9', iv:[0,4,7,11,14]}, 'm9': {s:'m9', iv:[0,3,7,10,14]}, 'm7b5': {s:'m7♭5', iv:[0,3,6,10]},
+  'dim7': {s:'dim7', iv:[0,3,6,9]}, '7sus4': {s:'7sus4', iv:[0,5,7,10]}, 'mMaj7': {s:'mMaj7', iv:[0,3,7,11]},
+  'aug': {s:'aug', iv:[0,4,8]}, 'sus2': {s:'sus2', iv:[0,2,7]}
+};
+const MAIN_Q = ['','m','7','maj7','m7','sus4','add9','dim'];          // パレットに並べる8種
+const MORE_Q = ['6','m6','9','maj9','m9','m7b5','dim7','7sus4','mMaj7','aug','sus2']; // 「その他」
+// [度数, ルート(pc), 質]
+const KEYS = {
+  major: {
+    label: 'C メジャー',
+    triads:   [['I',0,''],['ii',2,'m'],['iii',4,'m'],['IV',5,''],['V',7,''],['vi',9,'m'],['vii°',11,'dim']],
+    sevenths: [['I',0,'maj7'],['ii',2,'m7'],['iii',4,'m7'],['IV',5,'maj7'],['V',7,'7'],['vi',9,'m7'],['viiø',11,'m7b5']],
+    borrowed: [['♭III',3,''],['♭VI',8,''],['♭VII',10,''],['iv',5,'m']],
+    secondary:[['V/ii',9,'7'],['V/iii',11,'7'],['V/IV',0,'7'],['V/V',2,'7'],['V/vi',4,'7']],
+    // 直前がダイアトニックの i 番目のとき、次に来やすいもの（ダイアトニックの番号）
+    next: [[3,4,5],[4],[5,3],[4,0,1],[0,5],[3,1],[0]]
+  },
+  minor: {
+    label: 'A マイナー',
+    triads:   [['i',9,'m'],['ii°',11,'dim'],['♭III',0,''],['iv',2,'m'],['v',4,'m'],['♭VI',5,''],['♭VII',7,''],['V7',4,'7']],
+    sevenths: [['i',9,'m7'],['iiø',11,'m7b5'],['♭III',0,'maj7'],['iv',2,'m7'],['v',4,'m7'],['♭VI',5,'maj7'],['♭VII',7,'7'],['V7',4,'7']],
+    borrowed: [['I',9,''],['ii',11,'m'],['IV',2,''],['♭II',10,'']],
+    secondary:[['V/iv',9,'7'],['V/♭III',7,'7'],['V/♭VI',0,'7'],['V/♭VII',2,'7'],['V/v',11,'7']],
+    next: [[3,5,7],[7],[5,3],[7,6,0],[0,5],[6,2,1],[2,0],[0,5]]
+  }
+};
+const SPB = 0.625;      // ♩=96 の1拍（秒）
+const TOTAL = 32;       // 8小節 × 4拍
+
+// ───────── 設定 ─────────
+const prm = new URLSearchParams(location.search);
+const P = {
+  portrait: prm.get('o') === 'portrait',
+  key: prm.get('key') === 'minor' ? 'minor' : 'major',
+  nameFirst: prm.get('primary') !== 'degree',
+  likely: prm.get('likely') !== '0'
+};
+
+// ───────── 状態 ─────────
+// chord: {beat, root, q, bass(null|pc), nc}  … 次のコードまで持続
+const S = {
+  chords: [{beat:0, root:0, q:'', bass:null, nc:false}, {beat:4, root:9, q:'m', bass:null, nc:false}],
+  cursor: 8,          // 編集位置（拍）
+  selected: 4,        // 選択中のコードの拍（直前に置いたコード）。null なら未選択
+  step: 4,            // 進む幅（拍）
+  sevenths: false,    // ダイアトニックを 7th で並べる
+  showRoot: prm.get('pop') === 'root', showMore: prm.get('pop') === 'more',
+  playhead: null, history: [], future: []
+};
+
+const nm = c => !c ? '' : c.nc ? 'N.C.' : PC[c.root] + Q[c.q].s + (c.bass != null ? '/' + PC[c.bass] : '');
+const at = b => S.chords.find(c => c.beat === b) || null;
+const before = b => { let r = null; for (const c of S.chords) if (c.beat < b) r = c; return r; };
+const target = () => S.selected != null ? at(S.selected) : at(S.cursor);
+const pos = b => (Math.floor(b / 4) + 1) + '.' + (b % 4 + 1);
+
+// ───────── 音 ─────────
+let AC = null;
+function ac() {
+  try {
+    if (!AC) { const A = window.AudioContext || window.webkitAudioContext; if (!A) return null; AC = new A(); }
+    if (AC.state === 'suspended') AC.resume();
+    return AC;
+  } catch (e) { return null; }
+}
+function sound(c, t, dur) {
+  const a = ac(); if (!a || !c || c.nc) return;
+  const st = t == null ? a.currentTime + 0.01 : t, d = dur || 1.3;
+  const base = 52 + ((c.root - 4 + 12) % 12);                 // E3〜D♯4 にルート
+  const notes = Q[c.q].iv.map(i => base + i);
+  notes.unshift(40 + (((c.bass != null ? c.bass : c.root) - 4 + 12) % 12)); // ベース
+  const m = a.createGain(); m.gain.value = 0.22 / Math.sqrt(notes.length); m.connect(a.destination);
+  for (const n of notes) {
+    const o = a.createOscillator(); o.type = 'triangle'; o.frequency.value = 440 * Math.pow(2, (n - 69) / 12);
+    const g = a.createGain();
+    g.gain.setValueAtTime(0.0001, st); g.gain.linearRampToValueAtTime(1, st + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.4, st + Math.min(0.4, d * 0.6));
+    g.gain.setTargetAtTime(0.0001, st + Math.max(0.05, d - 0.08), 0.06);
+    o.connect(g); g.connect(m); o.start(st); o.stop(st + d + 0.4);
+  }
+}
+
+// ───────── 操作 ─────────
+function set(part) { Object.assign(S, part); render(); }
+function commit(part) {   // 元に戻せる変更
+  S.history = S.history.slice(-49).concat([{chords: S.chords, cursor: S.cursor, selected: S.selected}]);
+  S.future = [];
+  set(part);
+}
+function undo() {
+  if (!S.history.length) return;
+  const p = S.history[S.history.length - 1];
+  S.future = S.future.concat([{chords: S.chords, cursor: S.cursor, selected: S.selected}]);
+  S.history = S.history.slice(0, -1);
+  set({chords: p.chords, cursor: p.cursor, selected: p.selected});
+}
+function redo() {
+  if (!S.future.length) return;
+  const n = S.future[S.future.length - 1];
+  S.history = S.history.concat([{chords: S.chords, cursor: S.cursor, selected: S.selected}]);
+  S.future = S.future.slice(0, -1);
+  set({chords: n.chords, cursor: n.cursor, selected: n.selected});
+}
+// 編集位置に置く → 置いたコードを選択 → 進む幅だけ進む
+function place(root, q, nc) {
+  const b = S.cursor;
+  const c = {beat: b, root, q, bass: null, nc: !!nc};
+  const chords = S.chords.filter(x => x.beat !== b).concat([c]).sort((x, y) => x.beat - y.beat);
+  commit({chords, selected: b, cursor: Math.min(b + S.step, TOTAL - 1), showRoot: false, showMore: false});
+}
+// 選択中（無ければ編集位置）のコードを変える
+function modify(fn) {
+  const t = target(); if (!t || t.nc) return;
+  const n = fn(Object.assign({}, t));
+  commit({chords: S.chords.map(c => c.beat === t.beat ? n : c), selected: t.beat, showMore: false});
+  sound(n);
+}
+const setQ = q => modify(c => { c.q = q; return c; });
+// ベース：押すたびに 第1転回 → 第2転回 →（7th なら第3転回）→ 基本形
+const cycleBass = () => modify(c => {
+  const tones = Q[c.q].iv.slice(1).filter(i => i < 12).map(i => (c.root + i) % 12);
+  if (c.bass == null) c.bass = tones[0];
+  else { const k = tones.indexOf(c.bass); c.bass = (k < 0 || k + 1 >= tones.length) ? null : tones[k + 1]; }
+  return c;
+});
+function del() {
+  const t = target(); if (!t) return;
+  commit({chords: S.chords.filter(c => c.beat !== t.beat), selected: null}); // 前のコードがそのまま続く
+}
+let iv = null;
+function play() {   // 選択中のコードの小節（無ければ編集位置の1小節前）から2小節
+  const a = ac(); if (!a) return;
+  const start = (S.selected != null ? Math.floor(S.selected / 4) : Math.max(0, Math.floor(S.cursor / 4) - 1)) * 4;
+  const end = Math.min(start + 8, TOTAL), t0 = a.currentTime + 0.08, cs = S.chords;
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i], ce = i + 1 < cs.length ? cs[i + 1].beat : TOTAL;
+    const x = Math.max(c.beat, start), y = Math.min(ce, end);
+    if (x < y) sound(c, t0 + (x - start) * SPB, (y - x) * SPB);
+  }
+  clearInterval(iv);
+  iv = setInterval(() => {
+    const ph = start + (a.currentTime - t0) / SPB;
+    if (ph >= end) { clearInterval(iv); set({playhead: null}); } else set({playhead: Math.max(start, ph)});
+  }, 50);
+}
+const goto = b => set({cursor: b, selected: at(b) ? b : null, showRoot: false, showMore: false});
+
+// ───────── 描画 ─────────
+// ボタンに data-h（click）と data-d（pointerdown＝試聴）で関数番号を付ける
+let H = [];
+const h = fn => { H.push(fn); return H.length - 1; };
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+
+const COL = {
+  ink: '#1B1D21', sub: '#5A606B', line: '#C9CDD3', hair: '#D5D9DE', bg: '#EEF0F2', panel: '#F7F8F9',
+  orange: '#C2541F', orangeBg: '#FBEDE6', orangeLine: '#EBC3B1',
+  cobalt: '#2F5BEA', cobaltBg: '#EEF2FE', cobaltPress: '#DCE5FD', red: '#D92D20',
+  likelyBg: '#FFF8F4', likelyLine: '#E5B39C'
+};
+
+function chordBtn(t, i, tgt, isLikely, big) {
+  const [deg, root, q] = t;
+  const name = PC[root] + Q[q].s;
+  const sel = !!(tgt && !tgt.nc && tgt.root === root && tgt.q === q && (S.selected != null || at(S.cursor)));
+  const bg = sel ? COL.cobaltBg : (isLikely ? COL.likelyBg : '#FFFFFF');
+  const bd = sel ? COL.cobalt : (isLikely ? COL.likelyLine : COL.line);
+  const top = P.nameFirst ? deg : name, bot = P.nameFirst ? name : deg;
+  const ts = big ? (P.nameFirst ? 12 : 20) : (P.nameFirst ? 11 : 15);
+  const bs = big ? (P.nameFirst ? 21 : 13) : (P.nameFirst ? 15 : 11);
+  const tw = P.nameFirst ? 400 : 700, bw = P.nameFirst ? 700 : 400;
+  const tc = P.nameFirst ? COL.sub : COL.ink, bc = P.nameFirst ? COL.ink : COL.sub;
+  const c = {root, q, bass: null};
+  return `<button type="button" data-press="1" data-bg="${bg}" data-d="${h(() => sound(c))}" data-h="${h(() => place(root, q, false))}" aria-label="${esc(deg + ' ' + name)}"
+    style="position:relative;flex:1 1 0;min-width:0;height:${big ? 64 : 46}px;border-radius:10px;border:1px solid ${bd};box-shadow:${sel ? 'inset 0 0 0 1px ' + COL.cobalt : 'none'};background:${bg};display:flex;flex-direction:column;align-items:center;justify-content:center;gap:${big ? 3 : 2}px;padding:0;cursor:pointer;color:${COL.ink}">
+    <span style="font-size:${ts}px;font-weight:${tw};color:${tc};line-height:1.1">${esc(top)}</span>
+    <span style="font-size:${bs}px;font-weight:${bw};color:${bc};line-height:1.1">${esc(bot)}</span>
+    ${isLikely ? `<span style="position:absolute;top:7px;right:7px;width:7px;height:7px;border-radius:50%;background:${COL.orange}"></span>` : ''}
+  </button>`;
+}
+
+function qBtn(q, tgt, hgt) {
+  const has = !!(tgt && !tgt.nc), on = has && tgt.q === q;
+  return `<button type="button" data-h="${h(() => setQ(q))}" aria-label="コードの質を ${esc(q === '' ? 'メジャー' : Q[q].s)} にする"
+    style="height:${hgt}px;border-radius:10px;border:1px solid ${on ? COL.cobalt : COL.line};background:${on ? COL.cobalt : '#FFFFFF'};color:${on ? '#FFFFFF' : (has ? COL.ink : '#9AA3AF')};cursor:pointer;padding:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px">
+    <span style="font-size:13px;font-weight:700;line-height:1.1">${esc(q === '' ? '—' : Q[q].s)}</span>
+    <span style="font-size:10px;line-height:1.1;color:${on ? COL.cobaltPress : COL.sub}">${has ? esc(PC[tgt.root] + Q[q].s) : '&nbsp;'}</span>
+  </button>`;
+}
+
+const small = (label, fn, extra) => `<button type="button" data-h="${h(fn)}" ${extra || ''} style="height:36px;border-radius:10px;border:1px solid ${COL.line};background:#FFFFFF;font-size:12px;font-weight:700;color:${COL.ink};cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center">${label}</button>`;
+const icon = {
+  back: '<svg width="22" height="22" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l-6 6 6 6"/></svg>',
+  play: '<svg width="18" height="18" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M6 4l11 6-11 6z"/></svg>',
+  undo: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4L3 8l4 4M3 8h9a4.5 4.5 0 0 1 0 9H9"/></svg>',
+  redo: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 4l4 4-4 4M17 8H8a4.5 4.5 0 0 0 0 9h3"/></svg>',
+  del: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 5H9l-6 7 6 7h12z"/><path d="M17 9l-6 6M11 9l6 6"/></svg>',
+  close: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>'
+};
+
+function render() {
+  H = [];
+  const K = KEYS[P.key];
+  // 寸法
+  const W = P.portrait ? 834 : 1194, HH = P.portrait ? 1194 : 834;
+  const palH = P.portrait ? 250 : 206;           // 縦向きは入力方法のタブ 44 を上に足す
+  const leftW = P.portrait ? 208 : 228;
+  const gut = 56, bw = P.portrait ? 47 : 70, gridW = bw * 16;   // 4小節を表示
+  const gridAreaH = HH - 64 - 24 - 70 - palH;    // ルーラ20＋コード行22＋譜面
+  const page = Math.floor(S.cursor / 16), p0 = page * 16;
+  const tgt = target();
+  const melTop = 40, chdTop = 150;
+
+  // 次に来やすい
+  let likelyIdx = [];
+  const prev = before(S.cursor);
+  if (P.likely && prev && !prev.nc) {
+    let i = K.triads.findIndex(t => t[1] === prev.root && t[2] === prev.q);
+    if (i < 0) i = K.sevenths.findIndex(t => t[1] === prev.root && t[2] === prev.q);
+    if (i < 0) i = K.triads.findIndex(t => t[1] === prev.root);
+    if (i >= 0) likelyIdx = K.next[i] || [];
+  }
+  const list = S.sevenths ? K.sevenths : K.triads;
+
+  // ルーラ・コード行・譜面
+  let ruler = '', cells = '', chips = '', staffNames = '', barlines = '', notes = '';
+  for (let i = 0; i < 16; i++) {
+    const b = p0 + i, x = gut + i * bw;
+    ruler += `<div style="position:absolute;left:${x}px;bottom:0;width:1px;height:${i % 4 === 0 ? 12 : 5}px;background:#9AA3AF"></div>`;
+    if (i % 4 === 0) ruler += `<div style="position:absolute;left:${x}px;top:3px;font-size:11px;font-weight:700;color:${COL.sub};padding-left:4px">${page * 4 + i / 4 + 1}</div>`;
+    cells += `<button type="button" data-h="${h(() => goto(b))}" aria-label="${pos(b)} に移動" style="position:absolute;left:${x}px;top:0;width:${bw}px;height:22px;border:0;border-left:1px solid ${i % 4 === 0 ? COL.line : COL.bg};background:transparent;padding:0;cursor:pointer"></button>`;
+  }
+  for (let k = 0; k <= 4; k++) {
+    const x = gut + k * 4 * bw;
+    barlines += `<div style="position:absolute;left:${x}px;top:${melTop}px;width:1px;height:33px;background:#3A4049"></div><div style="position:absolute;left:${x}px;top:${chdTop}px;width:1px;height:33px;background:#3A4049"></div>`;
+  }
+  const cs = S.chords;
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i], end = i + 1 < cs.length ? cs[i + 1].beat : TOTAL;
+    const x0 = Math.max(c.beat, p0), x1 = Math.min(end, p0 + 16);
+    if (x0 < x1) {
+      const sel = S.selected === c.beat;
+      chips += `<button type="button" data-h="${h(() => { goto(c.beat); sound(c); })}" aria-label="${esc(pos(c.beat) + ' ' + nm(c))}"
+        style="position:absolute;left:${gut + (x0 - p0) * bw + 2}px;top:2px;width:${(x1 - x0) * bw - 4}px;height:18px;box-sizing:border-box;border-radius:4px;border:1px solid ${sel ? COL.cobalt : (c.nc ? COL.line : COL.orangeLine)};box-shadow:${sel ? 'inset 0 0 0 1px ' + COL.cobalt : 'none'};background:${c.nc ? '#F1F2F4' : (sel ? '#FFFFFF' : COL.orangeBg)};color:${c.nc ? COL.sub : COL.orange};font-size:12px;font-weight:700;text-align:left;padding:0 6px;overflow:hidden;white-space:nowrap;cursor:pointer">${esc((c.beat < p0 ? '… ' : '') + nm(c))}</button>`;
+    }
+    if (c.beat >= p0 && c.beat < p0 + 16)
+      staffNames += `<div style="position:absolute;left:${gut + (c.beat - p0) * bw + 6}px;top:${chdTop - 24}px;font-size:15px;font-weight:700;color:${COL.orange};white-space:nowrap">${esc(nm(c))}</div>`;
+  }
+  if (page === 0) {
+    for (const n of [[0,6],[1,5],[2,4],[3,5],[4,6],[5,8],[6,7],[8,5],[9,4],[10,3],[11,4],[12,2],[14,3]])
+      notes += `<div style="position:absolute;left:${gut + n[0] * bw + 14}px;top:${melTop + 28 - n[1] * 4}px;width:11px;height:8px;border-radius:50%;background:${COL.ink};transform:rotate(-20deg)"></div>`;
+  }
+  const staff = top => `<div style="position:absolute;left:${gut}px;top:${top}px;width:${gridW}px;height:33px;background:repeating-linear-gradient(to bottom,#3A4049 0px,#3A4049 1px,transparent 1px,transparent 8px)"></div>`;
+  const cx = gut + (S.cursor - p0) * bw;
+  const showPh = S.playhead != null && S.playhead >= p0 && S.playhead < p0 + 16;
+
+  // 全体ビュー
+  let cards = '';
+  for (let k = 0; k < 8; k++) {
+    const inBar = cs.filter(c => c.beat >= k * 4 && c.beat < k * 4 + 4).map(nm);
+    const cur = Math.floor(S.cursor / 4) === k, vis = Math.floor(k / 4) === page;
+    cards += `<button type="button" data-h="${h(() => goto(k * 4))}" aria-label="${k + 1}小節目へ" style="flex:1 1 0;min-width:0;border-radius:8px;border:1px solid ${cur ? COL.cobalt : (vis ? '#9AA3AF' : COL.hair)};box-shadow:${cur ? 'inset 0 0 0 1px ' + COL.cobalt : 'none'};background:${vis ? '#FFFFFF' : COL.panel};display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;padding:6px 8px;cursor:pointer;overflow:hidden">
+      <span style="font-size:11px;color:${COL.sub};font-weight:700">${k + 1}</span>
+      <span style="font-size:13px;color:${COL.orange};font-weight:700;white-space:nowrap">${inBar.length ? esc(inBar.join('  ')) : '&nbsp;'}</span></button>`;
+  }
+
+  const methodBtn = (l, horiz) => {
+    const on = l === 'コード';
+    return `<button type="button" style="${horiz ? 'flex:1 1 0;' : 'text-align:left;padding:0 12px;'}height:36px;border-radius:10px;border:1px solid ${on ? COL.cobalt : COL.line};background:${on ? COL.cobalt : '#FFFFFF'};color:${on ? '#FFFFFF' : COL.ink};font-size:13px;font-weight:700;cursor:pointer">${l}</button>`;
+  };
+  const methods = ['鍵盤', '譜面', 'MIDI', 'コード'];
+  const steps = [['1小節', 4], ['2拍', 2], ['1拍', 1]].map(([l, v], i) =>
+    `<button type="button" data-h="${h(() => set({step: v}))}" style="flex:1 1 0;border:0;${i ? 'border-left:1px solid #E3E6EA;' : ''}background:${S.step === v ? COL.cobalt : '#FFFFFF'};color:${S.step === v ? '#FFFFFF' : COL.ink};font-size:12px;font-weight:700;cursor:pointer;padding:0">${l}</button>`).join('');
+  const seg = (label, on, fn, first) => `<button type="button" data-h="${h(fn)}" style="border:0;${first ? '' : 'border-left:1px solid #E3E6EA;'}background:${on ? COL.cobalt : '#FFFFFF'};color:${on ? '#FFFFFF' : COL.ink};font-size:12px;font-weight:700;padding:0 12px;cursor:pointer">${label}</button>`;
+  const popBox = (style, title, closeFn, inner) => `<div style="position:absolute;${style};bottom:${palH + 8}px;box-sizing:border-box;background:#FFFFFF;border:1px solid ${COL.line};border-radius:12px;box-shadow:0 8px 24px rgba(27,31,36,0.16);padding:12px;display:flex;flex-direction:column;gap:10px">
+      <div style="display:flex;align-items:center;justify-content:space-between"><span style="font-size:13px;font-weight:700">${title}</span>
+      <button type="button" data-h="${h(closeFn)}" aria-label="閉じる" style="width:32px;height:32px;border-radius:8px;border:0;background:#F1F2F4;cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center;color:${COL.ink}">${icon.close}</button></div>${inner}</div>`;
+  const iconBtn = (svg, label, fn, op) => `<button type="button" data-h="${h(fn)}" aria-label="${label}" style="width:44px;height:44px;border:none;background:transparent;border-radius:10px;display:flex;align-items:center;justify-content:center;color:${COL.ink};cursor:pointer;opacity:${op}">${svg}</button>`;
+
+  document.getElementById('app').innerHTML = `
+<div style="position:relative;width:${W}px;height:${HH}px;overflow:hidden;background:${COL.bg};color:${COL.ink};font-family:'IBM Plex Sans JP','Hiragino Sans',sans-serif;display:flex;flex-direction:column">
+  <!-- トップバー 64 -->
+  <div style="height:64px;flex:none;background:#FFFFFF;border-bottom:1px solid ${COL.hair};display:flex;align-items:center;gap:10px;padding:0 16px;box-sizing:border-box">
+    ${iconBtn(icon.back, 'スケッチ一覧へ戻る', () => {}, 1)}
+    <div style="display:flex;flex-direction:column;gap:2px"><div style="font-size:17px;font-weight:700">スケッチ 03</div><div style="font-size:12px;color:${COL.sub}">${K.label} · 4/4 · ♩=96</div></div>
+    <div style="flex:1"></div>
+    <button type="button" data-h="${h(play)}" aria-label="選んだコードの小節から2小節を再生" style="height:44px;border-radius:22px;border:1px solid ${COL.line};background:#FFFFFF;display:flex;align-items:center;gap:8px;padding:0 16px 0 12px;cursor:pointer;font-size:13px;color:${COL.ink}">${icon.play}<span>2小節を聴く</span></button>
+    <div style="font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;min-width:52px;text-align:center">${pos(S.cursor)}</div>
+    <div style="flex:1"></div>
+    ${iconBtn(icon.undo, '元に戻す', undo, S.history.length ? 1 : 0.4)}
+    ${iconBtn(icon.redo, 'やり直す', redo, S.future.length ? 1 : 0.4)}
+  </div>
+  <!-- セクション行 24 -->
+  <div style="height:24px;flex:none;background:#FFFFFF;border-bottom:1px solid #E3E6EA;display:flex;align-items:center;padding-left:${gut}px;box-sizing:border-box">
+    <div style="height:18px;width:${gridW}px;box-sizing:border-box;border-radius:4px;background:#E7EAEE;font-size:11px;font-weight:700;color:#3A4049;display:flex;align-items:center;padding-left:8px">Aメロ（1–8小節）</div>
+  </div>
+  <!-- ルーラ 20 ＋ コード行 22 ＋ 譜面 -->
+  <div style="position:relative;flex:none;height:${gridAreaH}px;background:#FFFFFF">
+    <div style="position:absolute;left:0;top:0;width:100%;height:20px;border-bottom:1px solid #E3E6EA;background:#FAFBFC">${ruler}</div>
+    <div style="position:absolute;left:0;top:20px;width:100%;height:22px;border-bottom:1px solid #E3E6EA;background:#FFFFFF">
+      <div style="position:absolute;left:8px;top:4px;font-size:11px;font-weight:700;color:${COL.orange}">コード</div>${cells}${chips}
+    </div>
+    <div style="position:absolute;left:0;top:42px;width:100%;height:${gridAreaH - 42}px">
+      <div style="position:absolute;left:6px;top:${melTop + 10}px;font-size:11px;color:${COL.sub}">メロディ</div>
+      <div style="position:absolute;left:6px;top:${chdTop + 10}px;font-size:11px;color:${COL.orange};font-weight:700">コード</div>
+      ${staff(melTop)}${staff(chdTop)}${barlines}${notes}${staffNames}
+    </div>
+    <div style="position:absolute;left:${cx - 1}px;top:0;width:2px;height:100%;background:${COL.red};pointer-events:none"></div>
+    <div style="position:absolute;left:${cx - 5}px;top:0;width:10px;height:8px;background:${COL.red};clip-path:polygon(0 0,100% 0,50% 100%);pointer-events:none"></div>
+    ${showPh ? `<div style="position:absolute;left:${gut + (S.playhead - p0) * bw}px;top:0;width:2px;height:100%;background:${COL.ink};opacity:.55;pointer-events:none"></div>` : ''}
+  </div>
+  <div style="flex:1;background:#FFFFFF"></div>
+  <!-- 全体ビュー 70 -->
+  <div style="height:70px;flex:none;background:${COL.bg};border-top:1px solid ${COL.hair};display:flex;gap:6px;padding:8px 12px;box-sizing:border-box">${cards}</div>
+  <!-- 入力パレット -->
+  <div style="height:${palH}px;flex:none;background:${COL.panel};border-top:1px solid ${COL.hair};display:flex;flex-direction:column;box-sizing:border-box">
+    ${P.portrait ? `<div style="height:44px;flex:none;display:flex;align-items:center;gap:6px;padding:6px 10px 0;box-sizing:border-box"><span style="font-size:12px;color:${COL.sub};margin-right:4px">入力方法</span>${methods.map(m => methodBtn(m, true)).join('')}</div>` : ''}
+    <div style="flex:1;display:flex;min-height:0">
+      <!-- 左：進む幅・質・操作 -->
+      <div style="width:${leftW}px;flex:none;box-sizing:border-box;padding:10px;border-right:1px solid ${COL.hair};display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px"><span style="font-size:12px;color:${COL.sub};width:28px">進む</span>
+          <div style="flex:1;display:flex;height:32px;border-radius:10px;border:1px solid ${COL.line};overflow:hidden;background:#FFFFFF">${steps}</div></div>
+        <div style="display:flex;align-items:baseline;justify-content:space-between;height:14px"><span style="font-size:12px;color:${COL.sub}">質</span>
+          <span style="font-size:11px;color:${COL.sub};white-space:nowrap;overflow:hidden">${tgt && !tgt.nc ? esc(nm(tgt)) + ' を変える' : 'コードを選ぶと変えられる'}</span></div>
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px">${MAIN_Q.map(q => qBtn(q, tgt, 38)).join('')}</div>
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px">
+          ${small('その他', () => set({showMore: !S.showMore, showRoot: false}), S.showMore ? 'data-on="1"' : '')}
+          ${small('/ベース', cycleBass, 'aria-label="ベース音を変える（押すたびに転回）"')}
+          ${small('N.C.', () => place(0, '', true), 'aria-label="コードなしを置く"')}
+          ${small(icon.del, del, 'aria-label="選んだコードを消す"')}
+        </div>
+      </div>
+      <!-- 中央：ダイアトニック・借用・セカンダリー -->
+      <div style="flex:1;min-width:0;box-sizing:border-box;padding:10px 12px;display:flex;flex-direction:column;gap:8px">
+        <div style="height:30px;display:flex;align-items:center;gap:10px">
+          <span style="width:4px;height:14px;border-radius:2px;background:${COL.orange}"></span>
+          <span style="font-size:13px;font-weight:700">ダイアトニック</span><span style="font-size:12px;color:${COL.sub}">${K.label}</span>
+          <div style="flex:1"></div>
+          <span style="font-size:12px;color:${COL.sub}">置く位置 <b style="color:${COL.red};font-variant-numeric:tabular-nums">${pos(S.cursor)}</b></span>
+          <div style="display:flex;height:30px;border-radius:10px;border:1px solid ${COL.line};overflow:hidden;background:#FFFFFF">
+            ${seg('3和音', !S.sevenths, () => set({sevenths: false}), true)}${seg('7th', S.sevenths, () => set({sevenths: true}), false)}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;height:64px">${list.map((t, i) => chordBtn(t, i, tgt, likelyIdx.includes(i), true)).join('')}</div>
+        <div style="display:flex;gap:12px;align-items:flex-end">
+          <div style="flex:4 1 0;min-width:0;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:${COL.sub}">借用（同主調）</span>
+            <div style="display:flex;gap:6px">${K.borrowed.map((t, i) => chordBtn(t, i, tgt, false, false)).join('')}</div></div>
+          <div style="flex:5 1 0;min-width:0;display:flex;flex-direction:column;gap:4px"><span style="font-size:11px;color:${COL.sub}">セカンダリードミナント</span>
+            <div style="display:flex;gap:6px">${K.secondary.map((t, i) => chordBtn(t, i, tgt, false, false)).join('')}</div></div>
+          <button type="button" data-h="${h(() => set({showRoot: !S.showRoot, showMore: false}))}" aria-label="ルートから自由に選ぶ" style="flex:none;width:64px;height:46px;border-radius:10px;border:1px dashed #9AA3AF;background:${S.showRoot ? COL.cobaltBg : '#FFFFFF'};font-size:12px;font-weight:700;color:${COL.ink};cursor:pointer;padding:0">ルート…</button>
+        </div>
+      </div>
+      ${P.portrait ? '' : `<!-- 右：入力方法 -->
+      <div style="width:168px;flex:none;box-sizing:border-box;padding:10px;border-left:1px solid ${COL.hair};display:flex;flex-direction:column;gap:5px">
+        <span style="font-size:12px;color:${COL.sub};height:16px">入力方法</span>${methods.map(m => methodBtn(m, false)).join('')}
+      </div>`}
+    </div>
+  </div>
+  ${S.showRoot ? popBox(`right:${P.portrait ? 10 : 178}px;width:420px`, 'ルートから（置いたあと質を変える）', () => set({showRoot: false}),
+    `<div style="display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px">${PC.map((n, i) =>
+      `<button type="button" data-press="1" data-bg="#FFFFFF" data-d="${h(() => sound({root: i, q: '', bass: null}))}" data-h="${h(() => place(i, '', false))}" style="height:44px;border-radius:10px;border:1px solid ${COL.line};background:#FFFFFF;font-size:16px;font-weight:700;color:${COL.ink};cursor:pointer;padding:0">${n}</button>`).join('')}</div>`) : ''}
+  ${S.showMore ? popBox('left:10px;width:340px', 'その他の質', () => set({showMore: false}),
+    `<div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px">${MORE_Q.map(q => qBtn(q, tgt, 40)).join('')}</div>`) : ''}
+</div>`;
+}
+
+// 触れた瞬間に鳴らす（再描画しない：要素が差し替わると click が消えるため）。離すと click で置く。
+const app = document.getElementById('app');
+app.addEventListener('pointerdown', e => {
+  const b = e.target.closest('[data-d]'); if (!b) return;
+  H[+b.dataset.d]();
+  if (b.dataset.press) { b.style.background = COL.cobaltPress; }
+});
+['pointerup', 'pointerleave', 'pointercancel'].forEach(t => app.addEventListener(t, e => {
+  const b = e.target.closest && e.target.closest('[data-press]'); if (b) b.style.background = b.dataset.bg;
+}, true));
+app.addEventListener('click', e => {
+  const b = e.target.closest('[data-h]'); if (!b) return;
+  H[+b.dataset.h]();
+});
+render();
+</script>
+</body>
+</html>
