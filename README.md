@@ -54,7 +54,7 @@ open MusicMemo.xcodeproj
 | `App/Debug/` | 開発用の仕組み（デバッグビルドのみ） |
 | `Packages/MusicMemoCore/` | 曲データ、ファイル形式、記譜、入力、書き出しの処理（UI に依存しない。テストあり） |
 | `Support/Info.plist` | XcodeGen が生成（ファイル形式の登録など。編集は `project.yml` で。リポジトリには含めない） |
-| `Scripts/` | 補助スクリプト |
+| `Scripts/` | 補助スクリプト（`make-icons.py`：`Support/Icon/AppIcon-source.png` からアプリアイコンと書類アイコンを作る） |
 | `Tools/midi2musicmemo/` | MIDI（.mid）を MusicMemo の曲（.musicmemo）に変換するコマンド（[使い方](Tools/midi2musicmemo/README.md)） |
 
 ## 一時ファイル（容量を空けるとき）
